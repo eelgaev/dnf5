@@ -100,11 +100,20 @@ list(APPEND LIBDNF5_PC_REQUIRES_PRIVATE "${LIBSOLVEXT_MODULE_NAME}")
 target_link_libraries(libdnf5 PRIVATE ${LIBSOLVEXT_LIBRARIES})
 target_link_libraries(libdnf5_iface INTERFACE ${LIBSOLVEXT_LIBRARIES})
 
-pkg_check_modules(RPM REQUIRED rpm>=4.19.0)
+pkg_check_modules(RPM REQUIRED rpm>=4.14.0)
 list(APPEND LIBDNF5_PC_REQUIRES "${RPM_MODULE_NAME}")
 target_link_libraries(libdnf5 PRIVATE ${RPM_LIBRARIES})
 target_link_libraries(libdnf5_iface INTERFACE ${RPM_LIBRARIES})
 check_library_exists(rpm rpmteSetVfyLevel "" HAVE_RPMTE_SETVFYLEVEL)
+# rpm < 4.17 (e.g. rpm 4.14 on RHEL 8) lacks the transaction element API used by rpm::Transaction
+# (rpmtsSetChangeCallback, rpmteSetUserdata, rpmtsSetNotifyStyle) and rpmdbCookie.
+check_library_exists(rpm rpmtsSetChangeCallback "" HAVE_RPMTS_SETCHANGECALLBACK)
+check_library_exists(rpm rpmdbCookie "" HAVE_RPMDBCOOKIE)
+include(CheckCXXSourceCompiles)
+set(CMAKE_REQUIRED_INCLUDES ${RPM_INCLUDE_DIRS})
+check_cxx_source_compiles("#include <rpm/rpmtag.h>\nint main() { return RPMTAG_SYSUSERS; }" HAVE_RPMTAG_SYSUSERS)
+check_cxx_source_compiles("#include <rpm/rpmtag.h>\nint main() { return RPMTAG_PREUNTRANS + RPMTAG_POSTUNTRANS; }" HAVE_RPMTAG_UNTRANS)
+unset(CMAKE_REQUIRED_INCLUDES)
 
 if(WITH_COMPS)
     pkg_check_modules(LIBXML2 REQUIRED libxml-2.0)

@@ -1,0 +1,125 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 3795763..da1ef4d 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -35,7 +35,7 @@ set(CMAKE_MODULE_PATH ${CMAKE_MODULE_PATH} "${CMAKE_SOURCE_DIR}/cmake/Modules/")
+ # Find necessare libraries
+ 
+ FIND_PACKAGE(PkgConfig)
+-PKG_CHECK_MODULES(GLIB2 glib-2.0>=2.66 gio-2.0 REQUIRED)
++PKG_CHECK_MODULES(GLIB2 glib-2.0>=2.56 gio-2.0 REQUIRED)
+ PKG_SEARCH_MODULE(LIBCRYPTO REQUIRED libcrypto openssl)
+ PKG_CHECK_MODULES(LIBXML2 libxml-2.0 REQUIRED)
+ FIND_PACKAGE(CURL 7.52.0 REQUIRED)
+diff --git a/librepo/guri_compat.h b/librepo/guri_compat.h
+new file mode 100644
+index 0000000..a428b57
+--- /dev/null
++++ b/librepo/guri_compat.h
+@@ -0,0 +1,82 @@
++/* Minimal GUri stand-in for glib < 2.66 (RHEL 8 ships 2.56).
++ * Covers only what librepo uses: parse, scheme, host, port. */
++#ifndef __LR_GURI_COMPAT_H__
++#define __LR_GURI_COMPAT_H__
++
++#include <glib.h>
++
++#if !GLIB_CHECK_VERSION(2, 66, 0)
++
++#include <stdlib.h>
++#include <string.h>
++
++typedef struct {
++    gchar *scheme;
++    gchar *host;
++    gint port;
++} LrCompatUri;
++
++#define GUri LrCompatUri
++#define G_URI_FLAGS_NONE 0
++
++static inline void
++lr_compat_uri_unref(LrCompatUri *uri)
++{
++    if (!uri)
++        return;
++    g_free(uri->scheme);
++    g_free(uri->host);
++    g_free(uri);
++}
++G_DEFINE_AUTOPTR_CLEANUP_FUNC(LrCompatUri, lr_compat_uri_unref)
++
++/* scheme ":" [ "//" [ userinfo "@" ] host [ ":" port ] ] path... */
++static inline LrCompatUri *
++lr_compat_uri_parse(const gchar *uri_string, int flags, GError **error)
++{
++    (void)flags;
++    (void)error;
++    if (!uri_string)
++        return NULL;
++    gchar *scheme = g_uri_parse_scheme(uri_string);
++    if (!scheme)
++        return NULL;
++    LrCompatUri *uri = g_new0(LrCompatUri, 1);
++    uri->scheme = scheme;
++    uri->port = -1;
++    const gchar *p = uri_string + strlen(scheme) + 1;
++    if (strncmp(p, "//", 2) != 0)
++        return uri;
++    p += 2;
++    const gchar *end = p + strcspn(p, "/?#");
++    const gchar *at = memchr(p, '@', end - p);
++    if (at)
++        p = at + 1;
++    const gchar *host_end;
++    if (*p == '[') {
++        const gchar *close = memchr(p, ']', end - p);
++        if (!close) {
++            lr_compat_uri_unref(uri);
++            return NULL;
++        }
++        uri->host = g_strndup(p + 1, close - p - 1);
++        host_end = close + 1;
++    } else {
++        host_end = memchr(p, ':', end - p);
++        if (!host_end)
++            host_end = end;
++        uri->host = g_strndup(p, host_end - p);
++    }
++    if (host_end < end && *host_end == ':' && host_end + 1 < end)
++        uri->port = (gint)strtol(host_end + 1, NULL, 10);
++    return uri;
++}
++
++#define g_uri_parse(s, f, e) lr_compat_uri_parse((s), (f), (e))
++#define g_uri_get_scheme(u) ((const gchar *)(u)->scheme)
++#define g_uri_get_host(u) ((const gchar *)(u)->host)
++#define g_uri_get_port(u) ((u)->port)
++
++#endif /* !GLIB_CHECK_VERSION(2, 66, 0) */
++
++#endif
+diff --git a/librepo/handle.c b/librepo/handle.c
+index 0161096..d2a34f4 100644
+--- a/librepo/handle.c
++++ b/librepo/handle.c
+@@ -50,6 +50,7 @@
+ #include "downloader.h"
+ #include "fastestmirror_internal.h"
+ #include "cleanup.h"
++#include "guri_compat.h"
+ 
+ /* OpenSSL 4.0+ uses providers, older versions use engines for PKCS#11 */
+ #if OPENSSL_VERSION_NUMBER >= 0x40000000L
+diff --git a/librepo/metalink.c b/librepo/metalink.c
+index f56b5bc..13b9053 100644
+--- a/librepo/metalink.c
++++ b/librepo/metalink.c
+@@ -30,6 +30,7 @@
+ #include "metalink.h"
+ #include "metalink_internal.h"
+ #include "xmlparser_internal.h"
++#include "guri_compat.h"
+ 
+ /** TODO:
+  * - (?) Use GStringChunk

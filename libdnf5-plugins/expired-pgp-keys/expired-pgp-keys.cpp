@@ -315,6 +315,10 @@ void ExpiredPgpKeys::process_expired_pgp_keys(const libdnf5::base::Transaction &
         }
     }
 
+    // Close the read cursor before writing to the rpmdb: with the Berkeley DB backend (rpm < 4.16)
+    // the erase below waits forever for the read lock this process still holds.
+    mi = rpmdbFreeIterator(mi);
+
 #ifndef HAVE_RPM6
     if (!aborted && !keys_to_remove.empty()) {
         if (rpmtsRun(ts, nullptr, RPMPROB_FILTER_NONE)) {
@@ -330,7 +334,6 @@ void ExpiredPgpKeys::process_expired_pgp_keys(const libdnf5::base::Transaction &
     }
 #endif
 
-    rpmdbFreeIterator(mi);
     rpmtsFree(ts);
 
     if (aborted) {

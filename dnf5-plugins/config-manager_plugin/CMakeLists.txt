@@ -11,7 +11,8 @@ set_target_properties(config-manager_cmd_plugin PROPERTIES PREFIX "")
 pkg_check_modules(LIBFMT REQUIRED fmt)
 target_link_libraries(libdnf5-cli PUBLIC ${LIBFMT_LIBRARIES})
 
-find_package(CURL 7.62.0 REQUIRED)
+# RHEL 8 curl 7.61.1 has the URL API (curl_url) backported from 7.62
+find_package(CURL 7.61.1 REQUIRED)
 include_directories(${CURL_INCLUDE_DIR})
 
 find_package(ZLIB REQUIRED)

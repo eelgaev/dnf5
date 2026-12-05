@@ -21,6 +21,7 @@
 #ifndef LIBDNF5_RPM_TRANSACTION_HPP
 #define LIBDNF5_RPM_TRANSACTION_HPP
 
+#include "conf/config.h"
 #include "rpm_log_guard.hpp"
 
 #include "libdnf5/base/base_weak.hpp"
@@ -34,7 +35,9 @@
 #include <rpm/rpmps.h>
 #include <rpm/rpmts.h>
 
+#include <map>
 #include <memory>
+#include <unordered_map>
 
 // Required for building with fmt >= 10
 // See: https://github.com/fmtlib/fmt/blob/10.0.0/ChangeLog.rst?plain=1#L68
@@ -346,6 +349,22 @@ private:
     bool last_item_added_ts_element{false};               // Did the last item add the element ts?
 
     std::map<unsigned int, rpmte> implicit_ts_elements;  // elements added to the librpm transaction by librpm itself
+
+#ifndef HAVE_RPMTS_SETCHANGECALLBACK
+    // librpm < 4.17 has no change callback, element userdata or element-style notify callback.
+    // The elements are mapped to their items after they are added, and the notify callback
+    // (which gets the header and key there) finds its element through these maps.
+    std::map<unsigned int, base::TransactionPackage *> erase_items;  // rpmdb record number -> item
+    std::unordered_map<rpmte, base::TransactionPackage *> te_items;
+    std::unordered_map<const void *, rpmte> te_by_key;
+    std::unordered_map<unsigned int, rpmte> te_by_rpmdb_record;
+
+    /// Map the elements of the librpm transaction to the items and collect implicit elements.
+    void map_ts_elements();
+
+    /// Return the transaction element of a notify callback (the header and key of librpm < 4.17).
+    rpmte callback_element(Header hdr, const void * key) const;
+#endif
     bool downgrade_requested{false};
     std::vector<base::TransactionPackage> transaction_items;
 
@@ -413,7 +432,9 @@ private:
     /// @param te  Transaction element
     /// @param other  Related transaction element (or NULL)
     /// @param data  Application private data from rpmtsSetChangeCallback()
+#ifdef HAVE_RPMTS_SETCHANGECALLBACK
     static int ts_change_callback(int event, rpmte te, rpmte other, void * data);
+#endif
 
     static TransactionCallbacks::ScriptType rpm_tag_to_script_type(rpmTag_e tag) noexcept;
 

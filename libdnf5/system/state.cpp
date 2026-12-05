@@ -31,7 +31,12 @@
 
 #include <fcntl.h>
 #include <libdnf5/comps/group/package.hpp>
+#if __has_include(<rpm/rpmcrypto.h>)
 #include <rpm/rpmcrypto.h>
+#else
+#include <rpm/rpmpgp.h>  // rpm < 4.19 declares the digest API here
+#define RPM_HASH_SHA256 PGPHASHALGO_SHA256
+#endif
 #include <rpm/rpmdb.h>
 #include <rpm/rpmtag.h>
 #include <rpm/rpmts.h>

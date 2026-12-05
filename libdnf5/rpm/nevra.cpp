@@ -22,7 +22,11 @@
 
 #include "libdnf5/utils/bgettext/bgettext-mark-domain.h"
 
+#if __has_include(<rpm/rpmver.h>)
 #include <rpm/rpmver.h>
+#else
+#include <rpm/rpmlib.h>  // rpm < 4.17 declares rpmvercmp() here
+#endif
 
 
 namespace libdnf5::rpm {

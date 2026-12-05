@@ -96,7 +96,9 @@ Transaction::Transaction(const BaseWeakPtr & base) : base(base), rpm_log_guard(b
     set_root_dir(config.get_installroot_option().get_value().c_str());
     auto vsflags = static_cast<rpmVSFlags>(rpmExpandNumeric("%{?__vsflags}"));
     set_signature_verify_flags(vsflags);
+#ifdef HAVE_RPMTS_SETCHANGECALLBACK
     rpmtsSetChangeCallback(ts, ts_change_callback, this);
+#endif
 }
 
 Transaction::Transaction(Base & base) : Transaction(base.get_weak_ptr()) {}
@@ -116,6 +118,33 @@ void Transaction::set_root_dir(const char * root_dir) {
         throw TransactionError(M_("Cannot set root directory \"{}\""), std::string(root_dir));
     }
 }
+
+#ifndef HAVE_RPMDBCOOKIE
+namespace {
+
+// rpmdbCookie() of rpm >= 4.17: a SHA-1 digest of the package record numbers in the Name index.
+char * rpmdbCookie(rpmdb db) {
+    void * cookie = nullptr;
+    rpmdbIndexIterator ii = rpmdbIndexIteratorInit(db, RPMDBI_NAME);
+    if (ii) {
+        DIGEST_CTX ctx = rpmDigestInit(PGPHASHALGO_SHA1, RPMDIGEST_NONE);
+        const void * key = nullptr;
+        size_t keylen = 0;
+        while (rpmdbIndexIteratorNext(ii, &key, &keylen) == 0) {
+            unsigned int npkgs = rpmdbIndexIteratorNumPkgs(ii);
+            for (unsigned int i = 0; i < npkgs; i++) {
+                unsigned int offset = rpmdbIndexIteratorPkgOffset(ii, i);
+                rpmDigestUpdate(ctx, &offset, sizeof(offset));
+            }
+        }
+        rpmDigestFinal(ctx, &cookie, nullptr, 1);
+    }
+    rpmdbIndexIteratorFree(ii);
+    return static_cast<char *>(cookie);
+}
+
+}  // namespace
+#endif
 
 std::string Transaction::get_db_cookie() const {
     std::string rpmdb_cookie;
@@ -203,6 +232,9 @@ void Transaction::fill(const base::Transaction & transaction) {
                 break;
         }
     }
+#ifndef HAVE_RPMTS_SETCHANGECALLBACK
+    map_ts_elements();
+#endif
     if (!implicit_ts_elements.empty()) {
         // Workaround for https://github.com/rpm-software-management/rpm/issues/2837
         //
@@ -245,7 +277,9 @@ int Transaction::run() {
     if (base->get_config().get_ignorearch_option().get_value()) {
         ignore_set |= RPMPROB_FILTER_IGNOREARCH;
     }
+#ifdef HAVE_RPMTS_SETCHANGECALLBACK
     rpmtsSetNotifyStyle(ts, 1);
+#endif
     rpmtsSetNotifyCallback(ts, ts_callback, &callbacks_holder);
     auto * const callbacks = callbacks_holder.callbacks.get();
     if (callbacks) {
@@ -361,10 +395,12 @@ void Transaction::reinstall(base::TransactionPackage & item) {
         //TODO(jrohel): Why? Librpm does not provide this information.
         throw TransactionError(M_("Cannot reinstall package \"{}\""), item.get_package().get_full_nevra());
     }
+#ifdef HAVE_RPMTS_SETCHANGECALLBACK
     libdnf_assert(
         last_item_added_ts_element,
         "librpm has ignored explicit request to reinstall package \"{}\"",
         item.get_package().get_full_nevra());
+#endif
 }
 
 void Transaction::erase(base::TransactionPackage & item) {
@@ -379,6 +415,9 @@ void Transaction::erase(base::TransactionPackage & item) {
         //TODO(jrohel): Why? Librpm does not provide this information.
         throw TransactionError(M_("Cannot remove package \"{}\""), item.get_package().get_full_nevra());
     }
+#ifndef HAVE_RPMTS_SETCHANGECALLBACK
+    erase_items[rpmdb_id] = &item;
+#else
     if (!last_item_added_ts_element) {
         auto it = implicit_ts_elements.find(rpmdb_id);
         libdnf_assert(
@@ -389,6 +428,7 @@ void Transaction::erase(base::TransactionPackage & item) {
         rpmteSetUserdata(te, &item);
         implicit_ts_elements.erase(it);
     }
+#endif
 }
 
 void Transaction::install_up_down(base::TransactionPackage & item, libdnf5::transaction::TransactionItemAction action) {
@@ -419,15 +459,20 @@ void Transaction::install_up_down(base::TransactionPackage & item, libdnf5::tran
         //TODO(jrohel): Why? Librpm does not provide this information.
         throw TransactionError(msg_error, item.get_package().get_full_nevra());
     }
+#ifdef HAVE_RPMTS_SETCHANGECALLBACK
     libdnf_assert(
         last_item_added_ts_element,
         "librpm has ignored explicit request to {} package \"{}\"",
         msg_action,
         item.get_package().get_full_nevra());
+#endif
 }
 
 Nevra Transaction::trans_element_to_nevra(rpmte te) {
     Nevra nevra;
+    if (!te) {
+        return nevra;
+    }
     nevra.set_name(rpmteN(te));
     const char * epoch = rpmteE(te);
     nevra.set_epoch(epoch ? epoch : "0");
@@ -441,6 +486,7 @@ std::vector<std::string> Transaction::extract_rpm_messages() {
     return rpm_log_guard.extract_rpm_logs_buffer();
 }
 
+#ifdef HAVE_RPMTS_SETCHANGECALLBACK
 int Transaction::ts_change_callback(int event, rpmte te, rpmte other, void * data) {
     auto * transaction = static_cast<Transaction *>(data);
 
@@ -501,6 +547,60 @@ int Transaction::ts_change_callback(int event, rpmte te, rpmte other, void * dat
     return 0;
 }
 
+#else
+
+void Transaction::map_ts_elements() {
+    te_items.clear();
+    te_by_key.clear();
+    te_by_rpmdb_record.clear();
+    implicit_ts_elements.clear();
+    auto * iter = rpmtsiInit(ts);
+    while (rpmte te = rpmtsiNext(iter, static_cast<rpmElementTypes>(0))) {
+        if (rpmteType(te) == TR_ADDED) {
+            // explicit install/upgrade/downgrade/reinstall: the key is the item
+            const void * key = rpmteKey(te);
+            te_by_key[key] = te;
+            te_items[te] = static_cast<base::TransactionPackage *>(const_cast<void *>(key));
+        } else {
+            auto record = static_cast<unsigned int>(rpmteDBOffset(te));
+            te_by_rpmdb_record[record] = te;
+            auto it = erase_items.find(record);
+            if (it != erase_items.end()) {
+                te_items[te] = it->second;
+            } else {
+                implicit_ts_elements.insert({record, te});
+            }
+        }
+#if defined(HAVE_RPMTE_SETVFYLEVEL)
+        auto item_it = te_items.find(te);
+        if (item_it != te_items.end() && !item_it->second->get_package().is_pkg_gpgcheck_enabled()) {
+            auto & tsflags = base->get_config().get_tsflags_option().get_value();
+            bool nocrypto = std::find(tsflags.begin(), tsflags.end(), "nocrypto") != tsflags.end();
+            rpmteSetVfyLevel(te, nocrypto ? RPMSIG_NONE_TYPE : RPMSIG_DIGEST_TYPE);
+        }
+#endif
+    }
+    rpmtsiFree(iter);
+}
+
+rpmte Transaction::callback_element(Header hdr, const void * key) const {
+    if (key) {
+        auto it = te_by_key.find(key);
+        if (it != te_by_key.end()) {
+            return it->second;
+        }
+    }
+    if (hdr) {
+        auto it = te_by_rpmdb_record.find(headerGetInstance(hdr));
+        if (it != te_by_rpmdb_record.end()) {
+            return it->second;
+        }
+    }
+    return nullptr;
+}
+
+#endif
+
 TransactionCallbacks::ScriptType Transaction::rpm_tag_to_script_type(rpmTag_e tag) noexcept {
     switch (tag) {
         case RPMTAG_PREIN:
@@ -523,12 +623,16 @@ TransactionCallbacks::ScriptType Transaction::rpm_tag_to_script_type(rpmTag_e ta
             return TransactionCallbacks::ScriptType::TRIGGER_UNINSTALL;
         case RPMTAG_TRIGGERPOSTUN:
             return TransactionCallbacks::ScriptType::TRIGGER_POST_UNINSTALL;
+#ifdef HAVE_RPMTAG_SYSUSERS
         case RPMTAG_SYSUSERS:
             return TransactionCallbacks::ScriptType::SYSUSERS;
+#endif
+#ifdef HAVE_RPMTAG_UNTRANS
         case RPMTAG_PREUNTRANS:
             return TransactionCallbacks::ScriptType::PREUN_TRANSACTION;
         case RPMTAG_POSTUNTRANS:
             return TransactionCallbacks::ScriptType::POSTUN_TRANSACTION;
+#endif
         default:
             return TransactionCallbacks::ScriptType::UNKNOWN;
     }
@@ -549,8 +653,35 @@ void * Transaction::ts_callback(
     auto & transaction = *callbacks_holder.transaction;
     auto & logger = *transaction.base->get_logger();
     auto * const callbacks = callbacks_holder.callbacks.get();
+#ifdef HAVE_RPMTS_SETCHANGECALLBACK
     auto * const trans_element = static_cast<rpmte>(const_cast<void *>(te));
     auto * const item = trans_element ? static_cast<base::TransactionPackage *>(rpmteUserdata(trans_element)) : nullptr;
+    auto element_nevra = [&]() { return trans_element_to_nevra(trans_element); };
+#else
+    // librpm < 4.17 passes the element's header (or NULL) and key instead of the element
+    auto * const hdr = static_cast<Header>(const_cast<void *>(te));
+    auto * const trans_element = transaction.callback_element(hdr, pkg_key);
+    base::TransactionPackage * item = nullptr;
+    if (trans_element) {
+        auto it = transaction.te_items.find(trans_element);
+        if (it != transaction.te_items.end()) {
+            item = it->second;
+        }
+    }
+    auto element_nevra = [&]() {
+        if (trans_element || !hdr) {
+            return trans_element_to_nevra(trans_element);
+        }
+        Nevra nevra;
+        RpmHeader rpm_header(hdr);
+        nevra.set_name(rpm_header.get_name());
+        nevra.set_epoch(std::to_string(rpm_header.get_epoch()));
+        nevra.set_version(rpm_header.get_version());
+        nevra.set_release(rpm_header.get_release());
+        nevra.set_arch(rpm_header.get_arch());
+        return nevra;
+    };
+#endif
 
     switch (what) {
         case RPMCALLBACK_INST_PROGRESS:
@@ -564,7 +695,7 @@ void * Transaction::ts_callback(
             libdnf_assert_transaction_item_set();
             logger.info(
                 "RPM callback install start \"{}\" total {}",
-                to_full_nevra_string(trans_element_to_nevra(trans_element)),
+                to_full_nevra_string(element_nevra()),
                 total);
             if (callbacks) {
                 callbacks->install_start(*item, total);
@@ -618,7 +749,7 @@ void * Transaction::ts_callback(
             libdnf_assert_transaction_item_set();
             logger.info(
                 "RPM callback uninstall start \"{}\" total {}",
-                to_full_nevra_string(trans_element_to_nevra(trans_element)),
+                to_full_nevra_string(element_nevra()),
                 total);
             if (callbacks) {
                 callbacks->uninstall_start(*item, total);
@@ -631,7 +762,7 @@ void * Transaction::ts_callback(
             }
             logger.info(
                 "RPM callback uninstall stop \"{}\" amount {} total {}",
-                to_full_nevra_string(trans_element_to_nevra(trans_element)),
+                to_full_nevra_string(element_nevra()),
                 amount,
                 total);
             if (callbacks) {
@@ -644,7 +775,7 @@ void * Transaction::ts_callback(
                 callbacks_holder.base_transaction->set_rpm_messages(transaction.extract_rpm_messages());
             }
             logger.error(
-                "RPM callback unpack error \"{}\"", to_full_nevra_string(trans_element_to_nevra(trans_element)));
+                "RPM callback unpack error \"{}\"", to_full_nevra_string(element_nevra()));
             if (callbacks) {
                 callbacks->unpack_error(*item);
             }
@@ -652,7 +783,7 @@ void * Transaction::ts_callback(
         case RPMCALLBACK_CPIO_ERROR:
             // Not found usage in librpm.
             libdnf_assert_transaction_item_set();
-            logger.error("RPM callback CPIO error \"{}\"", to_full_nevra_string(trans_element_to_nevra(trans_element)));
+            logger.error("RPM callback CPIO error \"{}\"", to_full_nevra_string(element_nevra()));
             if (callbacks) {
                 callbacks->cpio_error(*item);
             }
@@ -660,7 +791,7 @@ void * Transaction::ts_callback(
         case RPMCALLBACK_SCRIPT_ERROR: {
             // amount is script tag
             auto script_type = rpm_tag_to_script_type(static_cast<rpmTag_e>(amount));
-            auto nevra = trans_element_to_nevra(trans_element);
+            auto nevra = element_nevra();
             // total is return code - if (!RPMSCRIPT_FLAG_CRITICAL) return_code = RPMRC_OK
             // therefore in case RPMRC_OK is passed, nothing critical happened
             // don't confuse the user by telling an error occurred, but exit code is "success"
@@ -689,7 +820,7 @@ void * Transaction::ts_callback(
                 callbacks_holder.base_transaction->clear_last_script_output();
             }
             auto script_type = rpm_tag_to_script_type(static_cast<rpmTag_e>(amount));
-            auto nevra = trans_element_to_nevra(trans_element);
+            auto nevra = element_nevra();
             logger.info(
                 "RPM callback start {} scriptlet \"{}\"",
                 TransactionCallbacks::script_type_to_string(script_type),
@@ -707,7 +838,7 @@ void * Transaction::ts_callback(
                 callbacks_holder.base_transaction->flush_last_script_output();
             }
             auto script_type = rpm_tag_to_script_type(static_cast<rpmTag_e>(amount));
-            auto nevra = trans_element_to_nevra(trans_element);
+            auto nevra = element_nevra();
             logger.info(
                 "RPM callback stop {} scriptlet \"{}\" return code {}",
                 TransactionCallbacks::script_type_to_string(script_type),
@@ -725,7 +856,7 @@ void * Transaction::ts_callback(
             }
             logger.info(
                 "RPM callback install stop \"{}\" amount {} total {}",
-                to_full_nevra_string(trans_element_to_nevra(trans_element)),
+                to_full_nevra_string(element_nevra()),
                 amount,
                 total);
             if (callbacks) {
